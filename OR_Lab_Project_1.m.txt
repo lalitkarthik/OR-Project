@@ -1,0 +1,532 @@
+clc;
+clear;
+
+%% Problem Setup
+%% 1. Generate random coordinates for 1 depot and 9 suppliers
+rng(1);  % For reproducibility
+n_suppliers = 9;
+N = n_suppliers + 1;  % depot (node 1) + suppliers (nodes 2:10)
+markets = 2:N;
+
+% Generate random coordinates in [0,10]
+coords = 10*rand(N, 2);
+% Optionally, fix the depot at a central location:
+coords(1,:) = [5, 5];
+dist = zeros(N);
+
+for i = 1:N
+    for j = 1:N
+        dx = coords(i,1) - coords(j,1);
+        dy = coords(i,2) - coords(j,2);
+        dist(i,j) = sqrt(dx^2 + dy^2);
+    end
+end
+
+disp(dist);
+% Total demand
+demand = 420;
+
+%% 4. Generate random capacities & unit costs for suppliers (Table I)
+rng(2);  % for reproducibility
+supply_quantity = randi([50,80], n_suppliers, 1);   % between 50 and 80 units
+purchase_cost = randi([15,30], n_suppliers, 1);   % between $15 and $30
+
+% Build a MATLAB table
+supplier_names = arrayfun(@(i) sprintf('S%d',i), (1:n_suppliers)','UniformOutput',false);
+T1 = table(supplier_names, supply_quantity, purchase_cost, ...
+           'VariableNames', {'Supplier','Capacity','UnitCost'});
+disp('Table I: Suppliers'' Capacities and Unit Costs');
+disp(T1);
+
+figure;
+hold on;
+scatter(coords(1,1), coords(1,2), 100, 'r', 'filled'); % Depot in red
+text(coords(1,1)+0.2, coords(1,2), 'Depot');
+for i = 2:N
+    scatter(coords(i,1), coords(i,2), 100, 'b', 'filled'); % Suppliers in blue
+    text(coords(i,1)+0.2, coords(i,2), sprintf('S%d', i-1));
+end
+title('Depot and Supplier Locations');
+xlabel('X Coordinate');
+ylabel('Y Coordinate');
+grid on;
+hold off;
+
+%% Variables
+x_c = optimvar('x_c', N, N, 'Type', 'integer', 'LowerBound', 0, 'UpperBound', 1);     % binary travel
+v_c = optimvar('v_c', N-1, 'Type', 'integer', 'LowerBound', 0, 'UpperBound', 1);     % market visit
+y_c = optimvar('y_c', N-1, 'LowerBound', 0, 'UpperBound', supply_quantity);          % purchase quantity
+q_c = optimvar('q_c', N, N, 'LowerBound', 0);                                        % quantity transported
+
+travel_cost_factor = 1;
+
+%% Objective (Weighted Cost + Emissions)
+travel_cost_c = travel_cost_factor * sum(sum(dist .* x_c));
+purchase_total_c = sum(y_c .* purchase_cost);
+
+obj_c = travel_cost_c + purchase_total_c;
+prob_c = optimproblem('Objective', obj_c);
+
+%% Constraints
+
+% 1. Demand met
+prob_c.Constraints.demandMet = sum(y_c) >= demand;
+
+% 2. Purchase only if visited
+for i = 1:N-1
+    prob_c.Constraints.(['buy_if_visit_' num2str(i)]) = y_c(i) <= supply_quantity(i) * v_c(i);
+end
+
+% 3. Flow conservation for travel
+for i = 1:N
+    prob_c.Constraints.(['flow_' num2str(i)]) = sum(x_c(i, :)) == sum(x_c(:, i));
+end
+
+% 4. No self-loops
+for i = 1:N
+    prob_c.Constraints.(['no_loop_' num2str(i)]) = x_c(i, i) == 0;
+end
+
+% 5. Routing only if visited
+for i = 2:N
+    prob_c.Constraints.(['in_' num2str(i)]) = sum(x_c(:, i)) == v_c(i - 1);
+    prob_c.Constraints.(['out_' num2str(i)]) = sum(x_c(i, :)) == v_c(i - 1);
+end
+
+% 6. Start and end at depot (node 1)
+prob_c.Constraints.start_depot = sum(x_c(1, :)) == 1;
+prob_c.Constraints.end_depot   = sum(x_c(:, 1)) == 1;
+
+% 7. Flow conservation for quantity transported (q)
+for i = 2:N
+    prob_c.Constraints.(['q_balance_' num2str(i)]) = ...
+        sum(q_c(:, i)) - sum(q_c(i, :)) == y_c(i - 1);
+end
+
+% 8. Depot flow: total out = demand
+prob_c.Constraints.q_depot_out = sum(q_c(1, :)) == demand;
+
+% 9. No inflow to depot
+prob_c.Constraints.q_depot_in = sum(q_c(:, 1)) == 0;
+
+% 10. Only transport if arc exists
+for i = 1:N
+    for j = 1:N
+        prob_c.Constraints.(['q_limit_' num2str(i) '_' num2str(j)]) = ...
+            q_c(i, j) <= demand * x_c(i, j);  % can't exceed demand
+    end
+end
+
+%% Solve
+opts_c = optimoptions('intlinprog', 'Display', 'iter');
+[sol_c, fval_c, exitflag, output_c] = solve(prob_c, 'Options', opts_c);
+
+%% Display Results
+disp('--- Solution Summary Travel and Purchase Cost ---');
+disp(['Total Cost: ', num2str(fval_c)]);
+disp(['Total Purchased: ', num2str(sum(sol_c.y_c))]);
+disp('Quantities Purchased at Markets:');
+disp(sol_c.y_c);
+disp('Suppliers Visited:');
+disp(sol_c.v_c);
+disp('Travel Decision Matrix:');
+disp(round(sol_c.x_c));
+disp('Quantity Transport Matrix:');
+disp(round(sol_c.q_c,1));
+
+figure;
+hold on;
+axis equal;
+grid on;
+
+% Plot depot
+scatter(coords(1,1), coords(1,2), 150, 'r', 'filled');
+text(coords(1,1)+0.2, coords(1,2), 'Depot', 'FontSize', 12, 'FontWeight', 'bold');
+
+% Plot suppliers
+for i = 2:N
+    scatter(coords(i,1), coords(i,2), 100, 'b', 'filled');
+    text(coords(i,1)+0.2, coords(i,2), sprintf('S%d', i-1), 'FontSize', 12);
+    if sol_c.y_c(i-1) ~= 0
+        text(coords(i,1)+1, coords(i,2), sprintf('Q = %d', sol_c.y_c(i-1)), 'FontSize', 12);
+    end
+end
+% Drawing Graph
+for i = 1:N
+    for j = 1:N
+        if round(sol_c.x_c(i,j)) == 1  % if arc (i,j) is in the solution
+            % Plot an arrow from node i to node j
+            xi = coords(i,1);
+            yi = coords(i,2);
+            xj = coords(j,1);
+            yj = coords(j,2);
+            quiver(xi, yi, xj - xi, yj - yi, 0, 'k', 'LineWidth', 2, 'MaxHeadSize', 0.4);
+        end
+    end
+end
+
+title('Optimal Path by Travel and Purchase Cost');
+xlabel('X Coordinate');
+ylabel('Y Coordinate');
+hold off
+
+
+%=================================================================================================================================================
+%Solving co2 constraints from here:
+x_co2 = optimvar('x_co2', N, N, 'Type', 'integer', 'LowerBound', 0, 'UpperBound', 1);     % binary travel
+v_co2 = optimvar('v_co2', N-1, 'Type', 'integer', 'LowerBound', 0, 'UpperBound', 1);     % market visit
+y_co2 = optimvar('y_co2', N-1, 'LowerBound', 0, 'UpperBound', supply_quantity);          % purchase quantity
+q_co2 = optimvar('q_co2', N, N, 'LowerBound', 0);                                        % quantity transported
+
+% Emission rate per km per unit
+unit_emission_rate_variable = 0.05;
+unit_emission_rate_fixed = 0.5;
+
+%% Objective (Weighted Cost + Emissions)
+travel_cost_co2 = sum(sum(dist .* x_co2));
+total_emission = unit_emission_rate_variable * sum(sum(dist .* q_co2)) + unit_emission_rate_fixed * travel_cost_co2;
+obj_co2 = total_emission;
+
+prob_co2 = optimproblem('Objective', obj_co2);
+
+%% Constraints
+
+% 1. Demand met
+prob_co2.Constraints.demandMet = sum(y_co2) >= demand;
+
+% 2. Purchase only if visited
+for i = 1:N-1
+    prob_co2.Constraints.(['buy_if_visit_' num2str(i)]) = y_co2(i) <= supply_quantity(i) * v_co2(i);
+end
+
+% 3. Flow conservation for travel
+for i = 1:N
+    prob_co2.Constraints.(['flow_' num2str(i)]) = sum(x_co2(i, :)) == sum(x_co2(:, i));
+end
+
+% 4. No self-loops
+for i = 1:N
+    prob_co2.Constraints.(['no_loop_' num2str(i)]) = x_co2(i, i) == 0;
+end
+
+% 5. Routing only if visited
+for i = 2:N
+    prob_co2.Constraints.(['in_' num2str(i)]) = sum(x_co2(:, i)) == v_co2(i - 1);
+    prob_co2.Constraints.(['out_' num2str(i)]) = sum(x_co2(i, :)) == v_co2(i - 1);
+end
+
+% 6. Start and end at depot (node 1)
+prob_co2.Constraints.start_depot = sum(x_co2(1, :)) == 1;
+prob_co2.Constraints.end_depot   = sum(x_co2(:, 1)) == 1;
+
+% 7. Flow conservation for quantity transported (q)
+for i = 2:N
+    prob_co2.Constraints.(['q_balance_' num2str(i)]) = ...
+        sum(q_co2(:, i)) - sum(q_co2(i, :)) == y_co2(i - 1);
+end
+
+% 8. Depot flow: total out = demand
+prob_co2.Constraints.q_depot_out = sum(q_co2(1, :)) == demand;
+
+% 9. No inflow to depot
+prob_co2.Constraints.q_depot_in = sum(q_co2(:, 1)) == 0;
+
+% 10. Only transport if arc exists
+for i = 1:N
+    for j = 1:N
+        prob_co2.Constraints.(['q_limit_' num2str(i) '_' num2str(j)]) = ...
+            q_co2(i, j) <= demand * x_co2(i, j);  % can't exceed demand
+    end
+end
+
+%% Solve
+opts_co2 = optimoptions('intlinprog', 'Display', 'iter');
+[sol_co2, fval_co2, exitflag, output_co2] = solve(prob_co2, 'Options', opts_co2);
+
+%% Display Results
+disp('--- Solution Summary by Emissions ---');
+disp(['Emissions: ', num2str(fval_co2)]);
+disp(['Total Purchased: ', num2str(sum(sol_co2.y_co2))]);
+disp('Quantities Purchased at Markets:');
+disp(sol_co2.y_co2);
+disp('Suppliers Visited:');
+disp(sol_co2.v_co2);
+disp('Travel Decision Matrix:');
+disp(round(sol_co2.x_co2));
+disp('Quantity Transport Matrix:');
+disp(round(sol_co2.q_co2,1));
+
+figure;
+hold on;
+axis equal;
+grid on;
+
+% Plot depot
+scatter(coords(1,1), coords(1,2), 150, 'r', 'filled');
+text(coords(1,1)+0.2, coords(1,2), 'Depot', 'FontSize', 12, 'FontWeight', 'bold');
+
+% Plot suppliers
+for i = 2:N
+    scatter(coords(i,1), coords(i,2), 100, 'b', 'filled');
+    text(coords(i,1)+0.2, coords(i,2), sprintf('S%d', i-1), 'FontSize', 12);
+    if sol_co2.y_co2(i-1) ~= 0
+        text(coords(i,1)+1, coords(i,2), sprintf('Q = %d', sol_co2.y_co2(i-1)), 'FontSize', 12);
+    end
+end
+
+% Drawing Graph
+for i = 1:N
+    for j = 1:N
+        if round(sol_co2.x_co2(i,j)) == 1  % if arc (i,j) is in the solution
+            % Plot an arrow from node i to node j
+            xi = coords(i,1);
+            yi = coords(i,2);
+            xj = coords(j,1);
+            yj = coords(j,2);
+
+            % Arrow line
+            quiver(xi, yi, xj - xi, yj - yi, 0, 'k', 'LineWidth', 2, 'MaxHeadSize', 0.4);
+        end
+    end
+end
+
+title('Optimal Path by CO2 Emissions');
+xlabel('X Coordinate');
+ylabel('Y Coordinate');
+hold off
+
+
+% =========================================================================================================================
+%% Variables
+x_w = optimvar('x_w', N, N, 'Type', 'integer', 'LowerBound', 0, 'UpperBound', 1);     % binary travel
+v_w = optimvar('v_w', N-1, 'Type', 'integer', 'LowerBound', 0, 'UpperBound', 1);     % market visit
+y_w = optimvar('y_w', N-1, 'LowerBound', 0, 'UpperBound', supply_quantity);          % purchase quantity
+q_w = optimvar('q_w', N, N, 'LowerBound', 0);                                        % quantity transported
+
+%% Objective (Weighted Cost + Emissions)
+travel_cost_w = travel_cost_factor * sum(sum(dist .* x_w));
+purchase_total_w = sum(y_w .* purchase_cost);
+total_travel_purchase_cost = travel_cost_w + purchase_total_w;
+total_emission_w = unit_emission_rate_variable * sum(sum(dist .* q_w)) + unit_emission_rate_fixed * travel_cost_w;
+
+alpha = 0.5;  % weight factor
+obj_w = alpha * (((total_travel_purchase_cost) - fval_c) / fval_c) + (((1 - alpha) * (total_emission_w - fval_co2)) / fval_co2);
+
+prob_w = optimproblem('Objective', obj_w);
+
+%% Constraints
+
+% 1. Demand met
+prob_w.Constraints.demandMet = sum(y_w) >= demand;
+
+% 2. Purchase only if visited
+for i = 1:N-1
+    prob_w.Constraints.(['buy_if_visit_' num2str(i)]) = y_w(i) <= supply_quantity(i) * v_w(i);
+end
+
+% 3. Flow conservation for travel
+for i = 1:N
+    prob_w.Constraints.(['flow_' num2str(i)]) = sum(x_w(i, :)) == sum(x_w(:, i));
+end
+
+% 4. No self-loops
+for i = 1:N
+    prob_w.Constraints.(['no_loop_' num2str(i)]) = x_w(i, i) == 0;
+end
+
+% 5. Routing only if visited
+for i = 2:N
+    prob_w.Constraints.(['in_' num2str(i)]) = sum(x_w(:, i)) == v_w(i - 1);
+    prob_w.Constraints.(['out_' num2str(i)]) = sum(x_w(i, :)) == v_w(i - 1);
+end
+
+% 6. Start and end at depot (node 1)
+prob_w.Constraints.start_depot = sum(x_w(1, :)) == 1;
+prob_w.Constraints.end_depot   = sum(x_w(:, 1)) == 1;
+
+% 7. Flow conservation for quantity transported (q)
+for i = 2:N
+    prob_w.Constraints.(['q_balance_' num2str(i)]) = ...
+        sum(q_w(:, i)) - sum(q_w(i, :)) == y_w(i - 1);
+end
+
+% 8. Depot flow: total out = demand
+prob_w.Constraints.q_depot_out = sum(q_w(1, :)) == demand;
+
+% 9. No inflow to depot
+prob_w.Constraints.q_depot_in = sum(q_w(:, 1)) == 0;
+
+% 10. Only transport if arc exists
+for i = 1:N
+    for j = 1:N
+        prob_w.Constraints.(['q_limit_' num2str(i) '_' num2str(j)]) = ...
+            q_w(i, j) <= demand * x_w(i, j);  % can't exceed demand
+    end
+end
+
+%% Solve
+opts_w = optimoptions('intlinprog', 'Display', 'iter');
+[sol_w, fval_w, exitflag, output] = solve(prob_w, 'Options', opts_w);
+
+%% Display Results
+disp('--- Solution Summary ---');
+disp(['Total Cost + Emissions (Weighted): ', num2str(fval_w)]);
+disp(['Total Purchased: ', num2str(sum(sol_w.y_w))]);
+disp('Quantities Purchased at Markets:');
+disp(sol_w.y_w);
+disp('Suppliers Visited:');
+disp(sol_w.v_w);
+disp('Travel Decision Matrix:');
+disp(round(sol_w.x_w));
+disp('Quantity Transport Matrix:');
+disp(round(sol_w.q_w,1));
+
+figure;
+hold on;
+axis equal;
+grid on;
+
+% Plot depot
+scatter(coords(1,1), coords(1,2), 150, 'r', 'filled');
+text(coords(1,1)+0.2, coords(1,2), 'Depot', 'FontSize', 12, 'FontWeight', 'bold');
+
+% Plot suppliers
+for i = 2:N
+    scatter(coords(i,1), coords(i,2), 100, 'b', 'filled');
+    text(coords(i,1)+0.2, coords(i,2), sprintf('S%d', i-1), 'FontSize', 12);
+    if sol_w.y_w(i-1) ~= 0
+        text(coords(i,1)+1, coords(i,2), sprintf('Q = %d', sol_w.y_w(i-1)), 'FontSize', 12);
+    end
+end
+
+% === Draw optimal path based on X_opt ===
+for i = 1:N
+    for j = 1:N
+        if round(sol_w.x_w(i,j)) == 1  % if arc (i,j) is in the solution
+            % Plot an arrow from node i to node j
+            xi = coords(i,1);
+            yi = coords(i,2);
+            xj = coords(j,1);
+            yj = coords(j,2);
+
+            % Arrow line
+            quiver(xi, yi, xj - xi, yj - yi, 0, 'k', 'LineWidth', 2, 'MaxHeadSize', 0.4);
+        end
+    end
+end
+
+title('Optimal Routing Path in GTTP');
+xlabel('X Coordinate');
+ylabel('Y Coordinate');
+hold off
+
+%derived from cobined objective value
+total_travel_purchase_cost = evaluate(total_travel_purchase_cost, sol_w);
+total_emission_w = evaluate(total_emission_w, sol_w);
+
+deviation_c = (total_travel_purchase_cost - fval_c) / fval_c;
+deviation_co2 = (total_emission_w - fval_co2) / fval_co2;
+disp('Deviation From Optimal Travel and Purchase Cost:');
+disp(deviation_c * 100);
+disp('Deviation From Emissions Cost:');
+disp(deviation_co2 * 100);
+
+
+% =========================================================================================================================
+alpha_var = linspace(0, 1, 11);
+total_cost_var = linspace(0, 0, 11);
+total_emission_var =  linspace(0, 0, 11);
+for var = 1:11
+    %% Variables
+    x_w = optimvar('x_w', N, N, 'Type', 'integer', 'LowerBound', 0, 'UpperBound', 1);     % binary travel
+    v_w = optimvar('v_w', N-1, 'Type', 'integer', 'LowerBound', 0, 'UpperBound', 1);     % market visit
+    y_w = optimvar('y_w', N-1, 'LowerBound', 0, 'UpperBound', supply_quantity);          % purchase quantity
+    q_w = optimvar('q_w', N, N, 'LowerBound', 0);                                        % quantity transported
+    
+    %% Objective (Weighted Cost + Emissions)
+    travel_cost_w = travel_cost_factor * sum(sum(dist .* x_w));
+    purchase_total_w = sum(y_w .* purchase_cost);
+    total_travel_purchase_cost = travel_cost_w + purchase_total_w;
+    total_emission_w = unit_emission_rate_variable * sum(sum(dist .* q_w)) + unit_emission_rate_fixed * travel_cost_w;
+    
+    obj_w = alpha_var(var) * (((total_travel_purchase_cost) - fval_c) / fval_c) + (((1 - alpha_var(var)) * (total_emission_w - fval_co2)) / fval_co2);
+    
+    prob_w = optimproblem('Objective', obj_w);
+    
+    %% Constraints
+    
+    % 1. Demand met
+    prob_w.Constraints.demandMet = sum(y_w) >= demand;
+    
+    % 2. Purchase only if visited
+    for i = 1:N-1
+        prob_w.Constraints.(['buy_if_visit_' num2str(i)]) = y_w(i) <= supply_quantity(i) * v_w(i);
+    end
+    
+    % 3. Flow conservation for travel
+    for i = 1:N
+        prob_w.Constraints.(['flow_' num2str(i)]) = sum(x_w(i, :)) == sum(x_w(:, i));
+    end
+    
+    % 4. No self-loops
+    for i = 1:N
+        prob_w.Constraints.(['no_loop_' num2str(i)]) = x_w(i, i) == 0;
+    end
+    
+    % 5. Routing only if visited
+    for i = 2:N
+        prob_w.Constraints.(['in_' num2str(i)]) = sum(x_w(:, i)) == v_w(i - 1);
+        prob_w.Constraints.(['out_' num2str(i)]) = sum(x_w(i, :)) == v_w(i - 1);
+    end
+    
+    % 6. Start and end at depot (node 1)
+    prob_w.Constraints.start_depot = sum(x_w(1, :)) == 1;
+    prob_w.Constraints.end_depot   = sum(x_w(:, 1)) == 1;
+    
+    % 7. Flow conservation for quantity transported (q)
+    for i = 2:N
+        prob_w.Constraints.(['q_balance_' num2str(i)]) = ...
+            sum(q_w(:, i)) - sum(q_w(i, :)) == y_w(i - 1);
+    end
+    
+    % 8. Depot flow: total out = demand
+    prob_w.Constraints.q_depot_out = sum(q_w(1, :)) == demand;
+    
+    % 9. No inflow to depot
+    prob_w.Constraints.q_depot_in = sum(q_w(:, 1)) == 0;
+    
+    % 10. Only transport if arc exists
+    for i = 1:N
+        for j = 1:N
+            prob_w.Constraints.(['q_limit_' num2str(i) '_' num2str(j)]) = ...
+                q_w(i, j) <= demand * x_w(i, j);  % can't exceed demand
+        end
+    end
+    
+    %% Solve
+    opts_w = optimoptions('intlinprog', 'Display', 'iter');
+    [sol_w, fval_w, exitflag, output] = solve(prob_w, 'Options', opts_w);
+    
+    %derived from cobined objective value
+    total_travel_purchase_cost = evaluate(total_travel_purchase_cost, sol_w);
+    total_emission_w = evaluate(total_emission_w, sol_w);
+
+    total_cost_var(var) = total_travel_purchase_cost;
+    total_emission_var(var) = total_emission_w;
+end
+
+% First figure
+figure;
+plot(alpha_var, total_cost_var, 'bo-')  % blue circles with lines
+title('Variation of Travelling and Purchase Cost wrt Alpha')
+xlabel('Alpha')
+ylabel('Travelling and Purchase Cost')
+grid on
+
+% Second figure
+figure;
+plot(alpha_var, total_emission_var, 'bo-')  % red squares with dashed lines
+title('Variation of Emission Cost wrt Alpha')
+xlabel('Alpha')
+ylabel('Emission Cost')
+grid on
